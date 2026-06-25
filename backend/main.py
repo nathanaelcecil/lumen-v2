@@ -236,19 +236,19 @@ def _extract_youtube_id(url: str) -> Optional[str]:
 
 def _fetch_youtube_transcript(video_id: str) -> str:
     """Fetch YouTube transcript server-side using youtube-transcript-api."""
-    from youtube_transcript_api import YouTubeTranscriptApi, NoTranscriptFound, TranscriptsDisabled
+    from youtube_transcript_api import YouTubeTranscriptApi
 
     try:
-        transcript_list = YouTubeTranscriptApi.get_transcript(video_id)
-    except (NoTranscriptFound, TranscriptsDisabled):
-        # Try any available language
+        ytt_api = YouTubeTranscriptApi()
+        transcript_list = ytt_api.fetch(video_id)
+    except Exception:
         try:
-            api = YouTubeTranscriptApi()
-            transcripts = api.list(video_id)
+            ytt_api = YouTubeTranscriptApi()
+            transcripts = ytt_api.list(video_id)
             transcript_obj = next(iter(transcripts))
             transcript_list = transcript_obj.fetch()
         except Exception as e:
-            raise RuntimeError(f"No captions available for this video. Try uploading the video file directly. ({e})")
+            raise RuntimeError(f"No captions available. Try uploading the video file directly. ({e})")
 
     lines = []
     for entry in transcript_list:
@@ -260,7 +260,6 @@ def _fetch_youtube_transcript(video_id: str) -> str:
             lines.append(f"[{timestamp}] {text}")
 
     return "\n".join(lines)
-
 
 async def transcribe_and_analyse(ws_id: str, file_path: Path, source_name: str):
     """Full Gemini pipeline for uploaded video files."""
