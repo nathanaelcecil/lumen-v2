@@ -1,0 +1,563 @@
+"""
+Lumen – FastAPI Backend
+Powered by Google Gemini for transcription + analysis.
+SQLite for workspace storage.
+
+YouTube transcripts are fetched server-side using youtube-transcript-api.
+yt-dlp is used for non-YouTube generic video URLs.
+"""
+
+import os
+import uuid
+import json
+import time
+import asyncio
+import traceback
+from pathlib import Path
+from typing import Optional
+import re as _re
+
+import aiosqlite
+import aiofiles
+from fastapi import FastAPI, UploadFile, File, HTTPException, BackgroundTasks
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
+from dotenv import load_dotenv
+
+from google import genai
+from google.genai import types
+
+load_dotenv()
+
+# ── Gemini setup ──────────────────────────────────────────────────────────────
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
+client: Optional[genai.Client] = None
+if GEMINI_API_KEY:
+    client = genai.Client(api_key=GEMINI_API_KEY)
+
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-1.5-flash")
+
+# ── Database ──────────────────────────────────────────────────────────────────
+DB_PATH    = Path("lumina.db")
+UPLOAD_DIR = Path("uploads")
+UPLOAD_DIR.mkdir(exist_ok=True)
+
+# ── App ───────────────────────────────────────────────────────────────────────
+app = FastAPI(title="Lumen Backend", version="3.0.0")
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+# ── DB helpers ────────────────────────────────────────────────────────────────
+async def init_db():
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute("""
+            CREATE TABLE IF NOT EXISTS workspaces (
+                id          TEXT PRIMARY KEY,
+                created_at  TEXT NOT NULL,
+                status      TEXT NOT NULL DEFAULT 'processing',
+                stage       TEXT NOT NULL DEFAULT 'uploading',
+                error       TEXT,
+                data        TEXT
+            )
+        """)
+        await db.commit()
+
+
+@app.on_event("startup")
+async def startup():
+    await init_db()
+
+
+async def set_stage(ws_id: str, stage: str, status: str = "processing"):
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute(
+            "UPDATE workspaces SET stage=?, status=? WHERE id=?",
+            (stage, status, ws_id),
+        )
+        await db.commit()
+
+
+async def save_workspace(ws_id: str, data: dict):
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute(
+            "UPDATE workspaces SET data=?, status='done', stage='done' WHERE id=?",
+            (json.dumps(data), ws_id),
+        )
+        await db.commit()
+
+
+async def save_error(ws_id: str, error: str):
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute(
+            "UPDATE workspaces SET error=?, status='error' WHERE id=?",
+            (error, ws_id),
+        )
+        await db.commit()
+
+
+# ── Gemini helpers ────────────────────────────────────────────────────────────
+async def gemini_generate_with_retry(fn, max_retries: int = 4):
+    delay = 30
+    for attempt in range(max_retries):
+        try:
+            loop = asyncio.get_event_loop()
+            return await loop.run_in_executor(None, fn)
+        except Exception as exc:
+            msg = str(exc)
+            if "429" in msg or "RESOURCE_EXHAUSTED" in msg:
+                if attempt < max_retries - 1:
+                    print(f"[WARN] 429 rate-limit hit, retrying in {delay}s (attempt {attempt+1}/{max_retries})")
+                    await asyncio.sleep(delay)
+                    delay = min(delay * 2, 120)
+                    continue
+            raise
+    raise RuntimeError("Gemini rate-limit retries exhausted — try again in a few minutes")
+
+
+ANALYSIS_PROMPT = """
+You are an expert educational content analyst. Analyse this video directly.
+Your job is to transcribe it and extract rich, structured learning material from it in a single pass.
+
+Return ONLY valid JSON (no markdown, no explanation) matching this exact schema:
+
+{
+  "title": "string — concise video title",
+  "summary": "string — 2-3 sentence plain-English summary",
+  "duration": "string — estimated duration like '12:34'",
+  "thumbnail": "",
+  "keyTakeaways": ["string"],
+  "learningObjectives": ["string"],
+  "chapters": [{"id":"c1","timestamp":"0:00","seconds":0,"title":"string","summary":"string"}],
+  "slides": [{"id":"s1","index":1,"chapterId":"c1","chapterLabel":"string","title":"string","bullets":["string"],"keyTakeaway":"string","imageQuery":"string"}],
+  "report": {
+    "executiveSummary":"string","learningObjectives":["string"],
+    "chapterBreakdown":[{"chapterId":"c1","narrative":"string"}],
+    "concepts":[{"id":"k1","term":"string","explanation":"string","example":"string"}],
+    "realWorldApplications":["string"],"quotes":[{"id":"q1","quote":"string","context":"string"}],
+    "keyInsights":["string"],"actionableTakeaways":["string"],"conclusion":"string"
+  },
+  "studyNotes": {
+    "learningObjectives":["string"],"keyConcepts":[{"heading":"string","body":"string"}],
+    "definitions":[{"term":"string","definition":"string"}],"importantFacts":["string"],
+    "examples":[{"title":"string","body":"string"}],"revisionNotes":["string"],
+    "examTips":["string"],"finalSummary":"string"
+  },
+  "flashcards": [{"id":"f1","front":"string","back":"string"}],
+  "quiz": [{"id":"q1","question":"string","options":["string","string","string","string"],"correctIndex":0}],
+  "transcript": [{"time":"0:00","seconds":0,"text":"string"}],
+  "knowledgeGraph": [{"id":"n1","label":"string","kind":"topic","relatedTo":["n2"]}]
+}
+
+Rules:
+- Generate chapters naturally based on when topics change (minimum 3).
+- One slide per chapter, no more no less.
+- At least 8 flashcards and 5 quiz questions.
+- knowledgeGraph: 6-12 nodes.
+- Return ONLY the JSON object.
+"""
+
+TRANSCRIPT_PROMPT = """
+You are an expert educational content analyst. Analyse this video transcript.
+Return ONLY valid JSON (no markdown, no explanation) matching this exact schema:
+
+{
+  "title": "string",
+  "summary": "string — 2-3 sentence summary",
+  "duration": "string — e.g. '12:34', from last transcript timestamp",
+  "thumbnail": "",
+  "keyTakeaways": ["string"],
+  "learningObjectives": ["string"],
+  "chapters": [{"id":"c1","timestamp":"0:00","seconds":0,"title":"string","summary":"string"}],
+  "slides": [{"id":"s1","index":1,"chapterId":"c1","chapterLabel":"string","title":"string","bullets":["string"],"keyTakeaway":"string","imageQuery":"string"}],
+  "report": {
+    "executiveSummary":"string","learningObjectives":["string"],
+    "chapterBreakdown":[{"chapterId":"c1","narrative":"string"}],
+    "concepts":[{"id":"k1","term":"string","explanation":"string","example":"string"}],
+    "realWorldApplications":["string"],"quotes":[{"id":"q1","quote":"string","context":"string"}],
+    "keyInsights":["string"],"actionableTakeaways":["string"],"conclusion":"string"
+  },
+  "studyNotes": {
+    "learningObjectives":["string"],"keyConcepts":[{"heading":"string","body":"string"}],
+    "definitions":[{"term":"string","definition":"string"}],"importantFacts":["string"],
+    "examples":[{"title":"string","body":"string"}],"revisionNotes":["string"],
+    "examTips":["string"],"finalSummary":"string"
+  },
+  "flashcards": [{"id":"f1","front":"string","back":"string"}],
+  "quiz": [{"id":"q1","question":"string","options":["string","string","string","string"],"correctIndex":0}],
+  "transcript": [{"time":"0:00","seconds":0,"text":"string"}],
+  "knowledgeGraph": [{"id":"n1","label":"string","kind":"topic","relatedTo":["n2"]}]
+}
+
+Rules:
+- Chapters: minimum 3, based on natural topic changes.
+- One slide per chapter.
+- At least 8 flashcards, 5 quiz questions.
+- Populate transcript from the timestamped lines provided.
+- knowledgeGraph: 6-12 nodes.
+- Return ONLY the JSON object.
+
+TRANSCRIPT:
+"""
+
+
+def _mime_for(path: Path) -> str:
+    suffix = path.suffix.lower()
+    if suffix in (".mp3", ".wav", ".m4a", ".ogg"):
+        return f"audio/{suffix.lstrip('.')}"
+    if suffix == ".mov":
+        return "video/quicktime"
+    if suffix == ".webm":
+        return "video/webm"
+    return "video/mp4"
+
+
+def _extract_youtube_id(url: str) -> Optional[str]:
+    if not _re.search(r"(youtube\.com|youtu\.be)", url, _re.IGNORECASE):
+        return None
+    for pattern in [
+        r"[?&]v=([0-9A-Za-z_-]{11})",
+        r"youtu\.be/([0-9A-Za-z_-]{11})",
+        r"/embed/([0-9A-Za-z_-]{11})",
+        r"/shorts/([0-9A-Za-z_-]{11})",
+        r"/v/([0-9A-Za-z_-]{11})",
+    ]:
+        m = _re.search(pattern, url)
+        if m:
+            return m.group(1)
+    return None
+
+
+def _fetch_youtube_transcript(video_id: str) -> str:
+    """Fetch YouTube transcript server-side using youtube-transcript-api."""
+    from youtube_transcript_api import YouTubeTranscriptApi, NoTranscriptFound, TranscriptsDisabled
+
+    try:
+        transcript_list = YouTubeTranscriptApi.get_transcript(video_id)
+    except (NoTranscriptFound, TranscriptsDisabled):
+        # Try any available language
+        try:
+            api = YouTubeTranscriptApi()
+            transcripts = api.list(video_id)
+            transcript_obj = next(iter(transcripts))
+            transcript_list = transcript_obj.fetch()
+        except Exception as e:
+            raise RuntimeError(f"No captions available for this video. Try uploading the video file directly. ({e})")
+
+    lines = []
+    for entry in transcript_list:
+        seconds = int(entry.get("start", 0))
+        mins, secs = divmod(seconds, 60)
+        timestamp = f"{mins}:{secs:02d}"
+        text = entry.get("text", "").strip()
+        if text:
+            lines.append(f"[{timestamp}] {text}")
+
+    return "\n".join(lines)
+
+
+async def transcribe_and_analyse(ws_id: str, file_path: Path, source_name: str):
+    """Full Gemini pipeline for uploaded video files."""
+    gemini_file_name: Optional[str] = None
+    try:
+        if not client:
+            raise RuntimeError("GEMINI_API_KEY not configured on server")
+
+        await set_stage(ws_id, "transcribing")
+
+        mime = _mime_for(file_path)
+        print(f"=== GEMINI UPLOAD | ws={ws_id} file={file_path} size={file_path.stat().st_size} ===")
+
+        loop = asyncio.get_event_loop()
+        gemini_file = await loop.run_in_executor(
+            None,
+            lambda: client.files.upload(
+                file=str(file_path),
+                config=types.UploadFileConfig(mime_type=mime, display_name=source_name),
+            ),
+        )
+        gemini_file_name = gemini_file.name
+        print(f"Upload success: {gemini_file_name}")
+
+        while gemini_file.state.name == "PROCESSING":
+            await asyncio.sleep(3)
+            gemini_file = await loop.run_in_executor(
+                None, lambda: client.files.get(name=gemini_file_name)
+            )
+
+        if gemini_file.state.name == "FAILED":
+            raise RuntimeError("Gemini file processing failed — try re-encoding to H.264 MP4")
+
+        await set_stage(ws_id, "analyzing")
+
+        file_part = types.Part.from_uri(file_uri=gemini_file.uri, mime_type=mime)
+        analysis_resp = await gemini_generate_with_retry(
+            lambda: client.models.generate_content(
+                model=GEMINI_MODEL,
+                contents=[file_part, ANALYSIS_PROMPT],
+            )
+        )
+
+        await set_stage(ws_id, "structuring")
+        raw = analysis_resp.text.strip()
+        if raw.startswith("```"):
+            raw = raw.split("```", 2)[1]
+            if raw.startswith("json"):
+                raw = raw[4:]
+            raw = raw.rsplit("```", 1)[0].strip()
+
+        workspace_data: dict = json.loads(raw)
+        workspace_data["id"]        = ws_id
+        workspace_data["createdAt"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        workspace_data["source"]    = source_name
+        if not workspace_data.get("thumbnail"):
+            workspace_data["thumbnail"] = ""
+
+        await save_workspace(ws_id, workspace_data)
+
+    except Exception as exc:
+        tb = traceback.format_exc()
+        print(f"[ERROR] workspace {ws_id}: {exc}\n{tb}")
+        await save_error(ws_id, str(exc))
+    finally:
+        if gemini_file_name and client:
+            try:
+                loop = asyncio.get_event_loop()
+                await loop.run_in_executor(
+                    None, lambda: client.files.delete(name=gemini_file_name)
+                )
+            except Exception:
+                pass
+        try:
+            file_path.unlink(missing_ok=True)
+        except Exception:
+            pass
+
+
+async def analyse_youtube_url(ws_id: str, url: str, video_id: str, prefetched_transcript: Optional[str] = None):
+    """Process a YouTube URL — uses prefetched transcript or fetches server-side."""
+    try:
+        if not client:
+            raise RuntimeError("GEMINI_API_KEY not configured on server")
+
+        await set_stage(ws_id, "transcribing")
+
+        if prefetched_transcript and prefetched_transcript.strip():
+            transcript_text = prefetched_transcript
+            print(f"=== USING PREFETCHED TRANSCRIPT | ws={ws_id} chars={len(transcript_text)} ===")
+        else:
+            # Fetch server-side — no extension needed
+            print(f"=== FETCHING TRANSCRIPT SERVER-SIDE | ws={ws_id} video_id={video_id} ===")
+            loop = asyncio.get_event_loop()
+            transcript_text = await loop.run_in_executor(
+                None, lambda: _fetch_youtube_transcript(video_id)
+            )
+            print(f"=== TRANSCRIPT FETCHED | ws={ws_id} chars={len(transcript_text)} ===")
+
+        if not transcript_text.strip():
+            raise RuntimeError("Transcript is empty — video may have no captions. Try uploading the video file directly.")
+
+        await set_stage(ws_id, "analyzing")
+        analysis_resp = await gemini_generate_with_retry(
+            lambda: client.models.generate_content(
+                model=GEMINI_MODEL,
+                contents=[TRANSCRIPT_PROMPT + transcript_text],
+            )
+        )
+
+        await set_stage(ws_id, "structuring")
+        raw = analysis_resp.text.strip()
+        if raw.startswith("```"):
+            raw = raw.split("```", 2)[1]
+            if raw.startswith("json"):
+                raw = raw[4:]
+            raw = raw.rsplit("```", 1)[0].strip()
+
+        workspace_data = json.loads(raw)
+        workspace_data["id"]        = ws_id
+        workspace_data["createdAt"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        workspace_data["source"]    = url
+        workspace_data["thumbnail"] = workspace_data.get("thumbnail") or (
+            f"https://img.youtube.com/vi/{video_id}/hqdefault.jpg" if video_id else ""
+        )
+
+        await save_workspace(ws_id, workspace_data)
+
+    except Exception as exc:
+        tb = traceback.format_exc()
+        print(f"[ERROR] youtube workspace {ws_id}: {exc}\n{tb}")
+        await save_error(ws_id, str(exc))
+
+
+def _ydl_download(url: str, opts: dict):
+    import yt_dlp
+    with yt_dlp.YoutubeDL(opts) as ydl:
+        ydl.download([url])
+
+
+async def analyse_url(ws_id: str, url: str):
+    """Download via yt-dlp for non-YouTube URLs, then run Gemini pipeline."""
+    try:
+        await set_stage(ws_id, "uploading")
+
+        tmp = UPLOAD_DIR / f"{ws_id}.mp4"
+        ydl_opts = {
+            "format": "bestvideo[ext=mp4][vcodec^=avc]+bestaudio[ext=m4a]/best[ext=mp4]/best",
+            "outtmpl": str(tmp),
+            "quiet": True,
+            "no_warnings": True,
+            "merge_output_format": "mp4",
+        }
+        loop = asyncio.get_event_loop()
+        await loop.run_in_executor(None, lambda: _ydl_download(url, ydl_opts))
+
+        if not tmp.exists():
+            candidates = list(UPLOAD_DIR.glob(f"{ws_id}.*"))
+            if not candidates:
+                raise RuntimeError("yt-dlp download produced no file — check the URL is public and ffmpeg is installed")
+            tmp = candidates[0]
+
+        await transcribe_and_analyse(ws_id, tmp, url)
+
+    except Exception as exc:
+        tb = traceback.format_exc()
+        print(f"[ERROR] url workspace {ws_id}: {exc}\n{tb}")
+        await save_error(ws_id, str(exc))
+
+
+# ── Routes ────────────────────────────────────────────────────────────────────
+
+@app.get("/health")
+async def health():
+    return {"status": "ok", "gemini_configured": bool(GEMINI_API_KEY)}
+
+
+@app.post("/api/workspaces/upload")
+async def upload_video(
+    background_tasks: BackgroundTasks,
+    file: UploadFile = File(...),
+):
+    if not GEMINI_API_KEY:
+        raise HTTPException(500, "GEMINI_API_KEY not configured on server")
+
+    ws_id  = f"ws_{uuid.uuid4().hex[:12]}"
+    suffix = Path(file.filename or "video.mp4").suffix or ".mp4"
+    dest   = UPLOAD_DIR / f"{ws_id}{suffix}"
+
+    async with aiofiles.open(dest, "wb") as f:
+        while chunk := await file.read(1024 * 1024):
+            await f.write(chunk)
+
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute(
+            "INSERT INTO workspaces (id, created_at, status, stage) VALUES (?,?,?,?)",
+            (ws_id, time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "processing", "uploading"),
+        )
+        await db.commit()
+
+    background_tasks.add_task(transcribe_and_analyse, ws_id, dest, file.filename or "Uploaded video")
+    return {"workspaceId": ws_id}
+
+
+@app.post("/api/workspaces/url")
+async def process_url(
+    background_tasks: BackgroundTasks,
+    payload: dict,
+):
+    """Accept a YouTube or video URL and process it.
+    If 'transcript' is provided, uses it directly. Otherwise fetches server-side."""
+    if not GEMINI_API_KEY:
+        raise HTTPException(500, "GEMINI_API_KEY not configured on server")
+
+    url = payload.get("url", "").strip()
+    if not url:
+        raise HTTPException(400, "url is required")
+
+    transcript: Optional[str] = payload.get("transcript") or None
+
+    ws_id = f"ws_{uuid.uuid4().hex[:12]}"
+
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute(
+            "INSERT INTO workspaces (id, created_at, status, stage) VALUES (?,?,?,?)",
+            (ws_id, time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "processing", "uploading"),
+        )
+        await db.commit()
+
+    video_id = _extract_youtube_id(url)
+
+    if video_id:
+        # YouTube URL — fetch transcript server-side if not provided
+        background_tasks.add_task(analyse_youtube_url, ws_id, url, video_id, transcript)
+    else:
+        # Non-YouTube URL — use yt-dlp
+        background_tasks.add_task(analyse_url, ws_id, url)
+
+    return {"workspaceId": ws_id}
+
+
+@app.get("/api/workspaces/{ws_id}/status")
+async def get_status(ws_id: str):
+    async with aiosqlite.connect(DB_PATH) as db:
+        async with db.execute(
+            "SELECT status, stage, error FROM workspaces WHERE id=?", (ws_id,)
+        ) as cur:
+            row = await cur.fetchone()
+
+    if not row:
+        raise HTTPException(404, "Workspace not found")
+
+    status, stage, error = row
+    resp = {"workspaceId": ws_id, "status": status, "stage": stage}
+    if error:
+        resp["error"] = error
+    return resp
+
+
+@app.get("/api/workspaces/{ws_id}")
+async def get_workspace(ws_id: str):
+    async with aiosqlite.connect(DB_PATH) as db:
+        async with db.execute(
+            "SELECT status, stage, error, data FROM workspaces WHERE id=?", (ws_id,)
+        ) as cur:
+            row = await cur.fetchone()
+
+    if not row:
+        raise HTTPException(404, "Workspace not found")
+
+    status, stage, error, data = row
+
+    if status == "error":
+        raise HTTPException(500, f"Processing failed: {error}")
+    if status != "done":
+        raise HTTPException(202, f"Still processing — stage: {stage}")
+
+    return JSONResponse(json.loads(data))
+
+
+@app.get("/api/workspaces")
+async def list_workspaces():
+    async with aiosqlite.connect(DB_PATH) as db:
+        async with db.execute(
+            "SELECT id, created_at, status, stage, error FROM workspaces ORDER BY created_at DESC"
+        ) as cur:
+            rows = await cur.fetchall()
+
+    return [
+        {"id": r[0], "createdAt": r[1], "status": r[2], "stage": r[3], "error": r[4]}
+        for r in rows
+    ]
+
+
+@app.delete("/api/workspaces/{ws_id}")
+async def delete_workspace(ws_id: str):
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute("DELETE FROM workspaces WHERE id=?", (ws_id,))
+        await db.commit()
+    return {"deleted": ws_id}
