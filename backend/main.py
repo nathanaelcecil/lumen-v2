@@ -232,33 +232,35 @@ def _extract_youtube_id(url: str) -> Optional[str]:
         if m:
             return m.group(1)
     return None
+
 def _fetch_youtube_transcript(video_id: str) -> str:
-    """Fetch YouTube transcript using a proxy to bypass cloud IP blocks."""
-    from youtube_transcript_api import YouTubeTranscriptApi
-    import requests
+    """Fetch YouTube transcript via Supadata API — no IP blocks."""
+    import httpx
 
-    proxy_url = os.getenv("PROXY_URL", None)
+    api_key = os.getenv("SUPADATA_API_KEY", "")
+    if not api_key:
+        raise RuntimeError("SUPADATA_API_KEY not configured on server")
 
-    try:
-        if proxy_url:
-            session = requests.Session()
-            session.proxies = {"http": proxy_url, "https": proxy_url}
-            ytt_api = YouTubeTranscriptApi(http_client=session)
-        else:
-            ytt_api = YouTubeTranscriptApi()
-        transcript_list = ytt_api.fetch(video_id)
-    except Exception as e:
-        raise RuntimeError(f"No captions available. Try uploading the video file directly. ({e})")
-
+    url = f"https://api.supadata.ai/v1/youtube/transcript?videoId={video_id}&lang=en"
+    
+    with httpx.Client(timeout=30) as client:
+        resp = client.get(url, headers={"x-api-key": api_key})
+    
+    if resp.status_code != 200:
+        raise RuntimeError(f"No captions available for this video. Try uploading the file directly.")
+    
+    data = resp.json()
+    chunks = data.get("content", [])
+    
     lines = []
-    for entry in transcript_list:
-        seconds = int(entry.get("start", 0))
+    for chunk in chunks:
+        seconds = int(chunk.get("offset", 0) / 1000)
         mins, secs = divmod(seconds, 60)
         timestamp = f"{mins}:{secs:02d}"
-        text = entry.get("text", "").strip()
+        text = chunk.get("text", "").strip()
         if text:
             lines.append(f"[{timestamp}] {text}")
-
+    
     return "\n".join(lines)
 
 async def transcribe_and_analyse(ws_id: str, file_path: Path, source_name: str):
