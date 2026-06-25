@@ -232,20 +232,18 @@ def _extract_youtube_id(url: str) -> Optional[str]:
         if m:
             return m.group(1)
     return None
-
 def _fetch_youtube_transcript(video_id: str) -> str:
     """Fetch YouTube transcript using a proxy to bypass cloud IP blocks."""
     from youtube_transcript_api import YouTubeTranscriptApi
+    import requests
 
-    # Free rotating proxy - replace with your own if needed
-    # Get free proxies at webshare.io or proxyscrape.com
-    proxies = {
-        "https": os.getenv("PROXY_URL", None)
-    }
+    proxy_url = os.getenv("PROXY_URL", None)
 
     try:
-        if proxies["https"]:
-            ytt_api = YouTubeTranscriptApi(proxies=proxies)
+        if proxy_url:
+            session = requests.Session()
+            session.proxies = {"http": proxy_url, "https": proxy_url}
+            ytt_api = YouTubeTranscriptApi(http_client=session)
         else:
             ytt_api = YouTubeTranscriptApi()
         transcript_list = ytt_api.fetch(video_id)
