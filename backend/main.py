@@ -233,22 +233,24 @@ def _extract_youtube_id(url: str) -> Optional[str]:
             return m.group(1)
     return None
 
-
 def _fetch_youtube_transcript(video_id: str) -> str:
-    """Fetch YouTube transcript server-side using youtube-transcript-api."""
+    """Fetch YouTube transcript using a proxy to bypass cloud IP blocks."""
     from youtube_transcript_api import YouTubeTranscriptApi
 
+    # Free rotating proxy - replace with your own if needed
+    # Get free proxies at webshare.io or proxyscrape.com
+    proxies = {
+        "https": os.getenv("PROXY_URL", None)
+    }
+
     try:
-        ytt_api = YouTubeTranscriptApi()
-        transcript_list = ytt_api.fetch(video_id)
-    except Exception:
-        try:
+        if proxies["https"]:
+            ytt_api = YouTubeTranscriptApi(proxies=proxies)
+        else:
             ytt_api = YouTubeTranscriptApi()
-            transcripts = ytt_api.list(video_id)
-            transcript_obj = next(iter(transcripts))
-            transcript_list = transcript_obj.fetch()
-        except Exception as e:
-            raise RuntimeError(f"No captions available. Try uploading the video file directly. ({e})")
+        transcript_list = ytt_api.fetch(video_id)
+    except Exception as e:
+        raise RuntimeError(f"No captions available. Try uploading the video file directly. ({e})")
 
     lines = []
     for entry in transcript_list:
