@@ -1,11 +1,19 @@
 import * as React from "react";
 import { useNavigate } from "@tanstack/react-router";
 import { motion, AnimatePresence } from "framer-motion";
-import { UploadCloud, Link2, FileVideo, ArrowRight, X, Sparkles } from "lucide-react";
+import { UploadCloud, Link2, FileVideo, FileText, ArrowRight, X, Sparkles } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { cn } from "@/lib/utils";
 import { setPendingFile } from "@/lib/pending-file";
+
+const ACCEPTED = "video/*,audio/*,application/pdf,.pdf";
+
+function fileIcon(file: File) {
+  if (file.type === "application/pdf" || file.name.endsWith(".pdf"))
+    return <FileText className="h-5 w-5 text-marker" strokeWidth={1.5} />;
+  return <FileVideo className="h-5 w-5 text-marker" strokeWidth={1.5} />;
+}
 
 export function UploadPanel() {
   const navigate = useNavigate();
@@ -33,6 +41,8 @@ export function UploadPanel() {
     setPendingFile(file);
     navigate({ to: "/processing", search: { name: file.name } });
   }
+
+  const isPdf = file?.type === "application/pdf" || file?.name?.endsWith(".pdf");
 
   return (
     <div className="mx-auto w-full max-w-lg">
@@ -62,7 +72,7 @@ export function UploadPanel() {
             <input
               ref={inputRef}
               type="file"
-              accept="video/*,audio/*"
+              accept={ACCEPTED}
               className="hidden"
               onChange={(e) => setFile(e.target.files?.[0] ?? null)}
             />
@@ -77,12 +87,12 @@ export function UploadPanel() {
                   className="flex flex-col items-center gap-2.5 px-6"
                 >
                   <div className="flex h-12 w-12 items-center justify-center rounded-xl border border-marker/30 bg-marker/10">
-                    <FileVideo className="h-5 w-5 text-marker" strokeWidth={1.5} />
+                    {fileIcon(file)}
                   </div>
                   <div>
                     <p className="max-w-xs truncate text-[14px] font-semibold">{file.name}</p>
                     <p className="mt-0.5 text-[12px] text-ink-faint">
-                      {(file.size / (1024 * 1024)).toFixed(1)} MB
+                      {isPdf ? "PDF document" : "Video/Audio"} · {(file.size / (1024 * 1024)).toFixed(1)} MB
                     </p>
                   </div>
                   <button
@@ -109,9 +119,9 @@ export function UploadPanel() {
                   </motion.div>
                   <div>
                     <p className="text-[14px] font-medium">
-                      Drop a video, or <span className="text-marker">browse</span>
+                      Drop a video, audio, or PDF — or <span className="text-marker">browse</span>
                     </p>
-                    <p className="mt-1 text-[12px] text-ink-faint">MP4, MOV, or MP3 · up to 2 GB</p>
+                    <p className="mt-1 text-[12px] text-ink-faint">MP4 · MOV · MP3 · PDF · up to 2 GB</p>
                   </div>
                 </motion.div>
               )}
@@ -150,7 +160,7 @@ export function UploadPanel() {
       </Button>
 
       <p className="mt-4 text-center text-[12px] text-ink-faint">
-        Processing usually takes 1–3 minutes depending on video length.
+        Processing usually takes 1–3 minutes depending on length.
       </p>
     </div>
   );

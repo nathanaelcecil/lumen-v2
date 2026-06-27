@@ -434,6 +434,126 @@ async def analyse_url(ws_id: str, url: str):
 
 # ── Routes ────────────────────────────────────────────────────────────────────
 
+
+
+# ── PDF helpers ───────────────────────────────────────────────────────────────
+
+PDF_PROMPT = """
+You are an expert educational content analyst. Analyse this PDF document.
+Extract rich, structured learning material from it.
+
+Return ONLY valid JSON (no markdown, no explanation) matching this exact schema:
+
+{
+  "title": "string",
+  "summary": "string — 2-3 sentence summary",
+  "duration": "string — estimated reading time like '12 min read'",
+  "thumbnail": "",
+  "keyTakeaways": ["string"],
+  "learningObjectives": ["string"],
+  "chapters": [{"id":"c1","timestamp":"p.1","seconds":0,"title":"string","summary":"string"}],
+  "slides": [{"id":"s1","index":1,"chapterId":"c1","chapterLabel":"string","title":"string","bullets":["string"],"keyTakeaway":"string","imageQuery":"string"}],
+  "report": {
+    "executiveSummary":"string","learningObjectives":["string"],
+    "chapterBreakdown":[{"chapterId":"c1","narrative":"string"}],
+    "concepts":[{"id":"k1","term":"string","explanation":"string","example":"string"}],
+    "realWorldApplications":["string"],"quotes":[{"id":"q1","quote":"string","context":"string"}],
+    "keyInsights":["string"],"actionableTakeaways":["string"],"conclusion":"string"
+  },
+  "studyNotes": {
+    "learningObjectives":["string"],"keyConcepts":[{"heading":"string","body":"string"}],
+    "definitions":[{"term":"string","definition":"string"}],"importantFacts":["string"],
+    "examples":[{"title":"string","body":"string"}],"revisionNotes":["string"],
+    "examTips":["string"],"finalSummary":"string"
+  },
+  "flashcards": [{"id":"f1","front":"string","back":"string"}],
+  "quiz": [{"id":"q1","question":"string","options":["string","string","string","string"],"correctIndex":0}],
+  "transcript": [{"time":"p.1","seconds":0,"text":"string"}],
+  "knowledgeGraph": [{"id":"n1","label":"string","kind":"topic","relatedTo":["n2"]}]
+}
+
+Rules:
+- Treat sections/chapters of the PDF as chapters (minimum 3).
+- One slide per chapter.
+- At least 8 flashcards and 5 quiz questions.
+- For transcript, use page references like "p.1", "p.2" etc.
+- Return ONLY the JSON object.
+"""
+
+
+async def analyse_pdf(ws_id: str, file_path: Path, source_name: str):
+    """Extract text from PDF and analyse with Gemini."""
+    gemini_file_name: Optional[str] = None
+    try:
+        if not client:
+            raise RuntimeError("GEMINI_API_KEY not configured on server")
+
+        await set_stage(ws_id, "transcribing")
+
+        print(f"=== PDF UPLOAD | ws={ws_id} file={file_path} ===")
+        loop = asyncio.get_event_loop()
+        gemini_file = await loop.run_in_executor(
+            None,
+            lambda: client.files.upload(
+                file=str(file_path),
+                config=types.UploadFileConfig(mime_type="application/pdf", display_name=source_name),
+            ),
+        )
+        gemini_file_name = gemini_file.name
+        print(f"PDF upload success: {gemini_file_name}")
+
+        while gemini_file.state.name == "PROCESSING":
+            await asyncio.sleep(3)
+            gemini_file = await loop.run_in_executor(
+                None, lambda: client.files.get(name=gemini_file_name)
+            )
+
+        if gemini_file.state.name == "FAILED":
+            raise RuntimeError("Gemini PDF processing failed")
+
+        await set_stage(ws_id, "analyzing")
+
+        file_part = types.Part.from_uri(file_uri=gemini_file.uri, mime_type="application/pdf")
+        analysis_resp = await gemini_generate_with_retry(
+            lambda: client.models.generate_content(
+                model=GEMINI_MODEL,
+                contents=[file_part, PDF_PROMPT],
+            )
+        )
+
+        await set_stage(ws_id, "structuring")
+        raw = analysis_resp.text.strip()
+        if raw.startswith("```"):
+            raw = raw.split("```", 2)[1]
+            if raw.startswith("json"):
+                raw = raw[4:]
+            raw = raw.rsplit("```", 1)[0].strip()
+
+        workspace_data: dict = json.loads(raw)
+        workspace_data["id"]        = ws_id
+        workspace_data["createdAt"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        workspace_data["source"]    = source_name
+        if not workspace_data.get("thumbnail"):
+            workspace_data["thumbnail"] = ""
+
+        await save_workspace(ws_id, workspace_data)
+
+    except Exception as exc:
+        tb = traceback.format_exc()
+        print(f"[ERROR] pdf workspace {ws_id}: {exc}\n{tb}")
+        await save_error(ws_id, str(exc))
+    finally:
+        if gemini_file_name and client:
+            try:
+                loop = asyncio.get_event_loop()
+                await loop.run_in_executor(None, lambda: client.files.delete(name=gemini_file_name))
+            except Exception:
+                pass
+        try:
+            file_path.unlink(missing_ok=True)
+        except Exception:
+            pass
+
 @app.get("/health")
 async def health():
     return {"status": "ok", "gemini_configured": bool(GEMINI_API_KEY)}
@@ -462,7 +582,12 @@ async def upload_video(
         )
         await db.commit()
 
-    background_tasks.add_task(transcribe_and_analyse, ws_id, dest, file.filename or "Uploaded video")
+    # Route to PDF or video pipeline based on file type
+    filename = file.filename or "upload"
+    if filename.lower().endswith(".pdf") or file.content_type == "application/pdf":
+        background_tasks.add_task(analyse_pdf, ws_id, dest, filename)
+    else:
+        background_tasks.add_task(transcribe_and_analyse, ws_id, dest, filename)
     return {"workspaceId": ws_id}
 
 
@@ -555,6 +680,78 @@ async def list_workspaces():
         for r in rows
     ]
 
+
+
+
+@app.post("/api/workspaces/{ws_id}/chat")
+async def chat_with_workspace(ws_id: str, payload: dict):
+    """AI chat about a specific workspace."""
+    if not client:
+        raise HTTPException(500, "GEMINI_API_KEY not configured on server")
+
+    async with aiosqlite.connect(DB_PATH) as db:
+        async with db.execute(
+            "SELECT status, data FROM workspaces WHERE id=?", (ws_id,)
+        ) as cur:
+            row = await cur.fetchone()
+
+    if not row:
+        raise HTTPException(404, "Workspace not found")
+
+    status, data = row
+    if status != "done":
+        raise HTTPException(400, "Workspace not ready yet")
+
+    workspace = json.loads(data)
+    user_message = payload.get("message", "").strip()
+    history = payload.get("history", [])
+
+    if not user_message:
+        raise HTTPException(400, "message is required")
+
+    # Build context from workspace
+    context = f"""You are an expert tutor who has studied this content thoroughly.
+
+Title: {workspace.get('title', '')}
+Summary: {workspace.get('summary', '')}
+
+Key Takeaways:
+{chr(10).join(f"- {t}" for t in workspace.get('keyTakeaways', []))}
+
+Chapters:
+{chr(10).join(f"- {c['title']}: {c['summary']}" for c in workspace.get('chapters', []))}
+
+Key Concepts:
+{chr(10).join(f"- {c['term']}: {c['explanation']}" for c in workspace.get('report', {}).get('concepts', []))}
+
+Transcript excerpt:
+{chr(10).join(f"[{t['time']}] {t['text']}" for t in workspace.get('transcript', [])[:50])}
+
+Answer the user's question based on this content. Be helpful, clear, and concise.
+If asked for examples, use ones from the content when possible.
+If asked something not covered in the content, say so honestly.
+"""
+
+    # Build message history for Gemini
+    gemini_messages = []
+    for msg in history[-10:]:  # Last 10 messages for context
+        gemini_messages.append(f"{msg['role'].upper()}: {msg['content']}")
+
+    gemini_messages.append(f"USER: {user_message}")
+
+    full_prompt = context + "\n\nCONVERSATION:\n" + "\n".join(gemini_messages) + "\n\nASSISTANT:"
+
+    try:
+        loop = asyncio.get_event_loop()
+        response = await gemini_generate_with_retry(
+            lambda: client.models.generate_content(
+                model=GEMINI_MODEL,
+                contents=[full_prompt],
+            )
+        )
+        return {"reply": response.text.strip()}
+    except Exception as exc:
+        raise HTTPException(500, f"Chat failed: {exc}")
 
 @app.delete("/api/workspaces/{ws_id}")
 async def delete_workspace(ws_id: str):

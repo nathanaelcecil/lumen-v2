@@ -13,6 +13,7 @@ import { TranscriptTab } from "@/components/dashboard/transcript-tab";
 import { SlideViewer } from "@/components/dashboard/slides/slide-viewer";
 import { ReportView } from "@/components/dashboard/report/report-view";
 import { StudyNotesView } from "@/components/dashboard/study-notes-view";
+import { ChatTab } from "@/components/dashboard/chat-tab";
 import {
   useWorkspace,
   loadDemoWorkspace,
@@ -21,13 +22,14 @@ import {
 import { emptyWorkspace } from "@/lib/types";
 
 const TABS = [
-  { value: "overview", label: "Overview", accent: "accent-blue" },
-  { value: "slides", label: "Slides", accent: "accent-purple" },
-  { value: "report", label: "Report", accent: "accent-emerald" },
-  { value: "notes", label: "Study Notes", accent: "accent-amber" },
-  { value: "quiz", label: "Quiz", accent: "accent-orange" },
-  { value: "flashcards", label: "Flashcards", accent: "accent-cyan" },
-  { value: "transcript", label: "Transcript", accent: "accent-slate" },
+  { value: "overview",    label: "Overview" },
+  { value: "slides",      label: "Slides" },
+  { value: "report",      label: "Report" },
+  { value: "notes",       label: "Study Notes" },
+  { value: "quiz",        label: "Quiz" },
+  { value: "flashcards",  label: "Flashcards" },
+  { value: "transcript",  label: "Transcript" },
+  { value: "chat",        label: "💬 Ask AI" },
 ] as const;
 
 const searchSchema = z.object({
@@ -39,7 +41,7 @@ export const Route = createFileRoute("/dashboard")({
   head: () => ({
     meta: [
       { title: "Workspace — Lumen" },
-      { name: "description", content: "Your AI-powered learning workspace — chapters, slides, study notes, flashcards, quiz and transcript." },
+      { name: "description", content: "Your AI-powered learning workspace." },
     ],
   }),
   component: DashboardPage,
@@ -49,13 +51,11 @@ function DashboardPage() {
   const search = Route.useSearch();
   const navigate = useNavigate();
 
-  // Load demo workspace into the store on first mount if ?demo=1.
   React.useEffect(() => {
     if (search.demo) {
       loadDemoWorkspace();
       navigate({ to: "/dashboard", search: {}, replace: true });
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   const stored = useWorkspace();
@@ -85,7 +85,6 @@ function DashboardPage() {
   return (
     <div className="min-h-screen bg-canvas">
       <DashboardTopbar workspace={workspace} />
-
       {isEmpty && <EmptyWorkspaceBanner />}
 
       <main className="container grid gap-8 py-8 lg:grid-cols-[280px_1fr] lg:gap-10 lg:py-10">
@@ -108,11 +107,7 @@ function DashboardPage() {
             </div>
 
             <TabsContent value="overview">
-              <OverviewTab
-                workspace={workspace}
-                activeChapter={activeChapter}
-                onNavigate={(t) => setTab(t)}
-              />
+              <OverviewTab workspace={workspace} activeChapter={activeChapter} onNavigate={(t) => setTab(t)} />
             </TabsContent>
             <TabsContent value="slides">
               <SlideViewer workspace={workspace} />
@@ -130,11 +125,10 @@ function DashboardPage() {
               <FlashcardsTab workspace={workspace} />
             </TabsContent>
             <TabsContent value="transcript">
-              <TranscriptTab
-                workspace={workspace}
-                activeSeconds={activeSeconds}
-                onJump={jumpToSeconds}
-              />
+              <TranscriptTab workspace={workspace} activeSeconds={activeSeconds} onJump={jumpToSeconds} />
+            </TabsContent>
+            <TabsContent value="chat">
+              <ChatTab workspace={workspace} />
             </TabsContent>
           </Tabs>
         </div>
@@ -155,18 +149,12 @@ function EmptyWorkspaceBanner() {
           <div className="min-w-0">
             <p className="text-sm font-medium">No workspace yet</p>
             <p className="text-xs text-ink-muted">
-              Upload a video to generate slides, notes, flashcards and a quiz — or load a demo workspace to explore.
+              Upload a video or PDF to generate slides, notes, flashcards and a quiz — or load a demo workspace.
             </p>
           </div>
         </div>
         <div className="flex shrink-0 items-center gap-2">
-          <Button
-            size="sm"
-            variant="outline"
-            onClick={() => {
-              loadDemoWorkspace();
-            }}
-          >
+          <Button size="sm" variant="outline" onClick={() => loadDemoWorkspace()}>
             <Wand2 className="h-3.5 w-3.5" /> Load demo
           </Button>
           <Button size="sm" variant="marker" onClick={() => navigate({ to: "/upload" })}>
@@ -178,5 +166,4 @@ function EmptyWorkspaceBanner() {
   );
 }
 
-// Used to keep the import live for potential debugging utilities.
 export { clearWorkspace };
