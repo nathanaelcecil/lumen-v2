@@ -1,7 +1,4 @@
-/**
- * api.ts — thin client that talks to the FastAPI backend.
- * Set VITE_API_URL in your .env to point at the backend (default: http://localhost:8000).
- */
+import { supabase } from "./supabase";
 
 const BASE = (import.meta as any).env?.VITE_API_URL ?? "http://localhost:8000";
 
@@ -12,46 +9,52 @@ export interface ProcessingStatus {
   error?: string;
 }
 
-/** Upload a local video/audio file. Returns the new workspace id. */
+async function getUserId(): Promise<string | null> {
+  const { data } = await supabase.auth.getUser();
+  return data.user?.id ?? null;
+}
+
+async function authHeaders(): Promise<Record<string, string>> {
+  const uid = await getUserId();
+  return uid ? { "x-user-id": uid } : {};
+}
+
 export async function uploadVideo(file: File): Promise<string> {
   const form = new FormData();
   form.append("file", file);
+  const headers = await authHeaders();
   const res = await fetch(`${BASE}/api/workspaces/upload`, {
     method: "POST",
+    headers,
     body: form,
   });
   if (!res.ok) throw new Error(`Upload failed: ${res.status} ${await res.text()}`);
-  const json = await res.json();
-  return json.workspaceId as string;
+  return (await res.json()).workspaceId as string;
 }
 
-/** Submit a YouTube / video URL. Backend fetches the transcript server-side. */
 export async function submitUrl(url: string): Promise<string> {
+  const headers = await authHeaders();
   const res = await fetch(`${BASE}/api/workspaces/url`, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: { "Content-Type": "application/json", ...headers },
     body: JSON.stringify({ url }),
   });
   if (!res.ok) throw new Error(`URL submit failed: ${res.status} ${await res.text()}`);
-  const json = await res.json();
-  return json.workspaceId as string;
+  return (await res.json()).workspaceId as string;
 }
 
-/** Poll processing status. */
 export async function getStatus(wsId: string): Promise<ProcessingStatus> {
   const res = await fetch(`${BASE}/api/workspaces/${wsId}/status`);
   if (!res.ok) throw new Error(`Status check failed: ${res.status}`);
   return res.json();
 }
 
-/** Fetch the completed workspace. Throws if not done yet. */
 export async function getWorkspace(wsId: string): Promise<import("./types").VideoWorkspace> {
   const res = await fetch(`${BASE}/api/workspaces/${wsId}`);
   if (!res.ok) throw new Error(`Workspace fetch failed: ${res.status} ${await res.text()}`);
   return res.json();
 }
 
-/** Poll until done (or error), calling onStage on each change. */
 export async function pollUntilDone(
   wsId: string,
   onStage: (stage: ProcessingStatus["stage"]) => void,
@@ -64,8 +67,7 @@ export async function pollUntilDone(
         onStage(status.stage);
         if (status.status === "done") {
           clearInterval(iv);
-          const ws = await getWorkspace(wsId);
-          resolve(ws);
+          resolve(await getWorkspace(wsId));
         } else if (status.status === "error") {
           clearInterval(iv);
           reject(new Error(status.error ?? "Processing failed"));
