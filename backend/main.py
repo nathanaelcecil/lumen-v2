@@ -35,7 +35,8 @@ client: Optional[genai.Client] = None
 if GEMINI_API_KEY:
     client = genai.Client(api_key=GEMINI_API_KEY)
 
-GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-1.5-flash")
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
+GEMINI_LITE_MODEL = os.getenv("GEMINI_LITE_MODEL", "gemini-2.5-flash-lite")
 
 # ── Database ──────────────────────────────────────────────────────────────────
 DB_PATH    = Path("lumina.db")
@@ -367,7 +368,7 @@ async def analyse_youtube_url(ws_id: str, url: str, video_id: str, prefetched_tr
         await set_stage(ws_id, "analyzing")
         analysis_resp = await gemini_generate_with_retry(
             lambda: client.models.generate_content(
-                model=GEMINI_MODEL,
+                model=GEMINI_LITE_MODEL,
                 contents=[TRANSCRIPT_PROMPT + transcript_text],
             )
         )
@@ -482,42 +483,45 @@ Rules:
 
 
 async def analyse_pdf(ws_id: str, file_path: Path, source_name: str):
-    """Extract text from PDF and analyse with Gemini."""
-    gemini_file_name: Optional[str] = None
+    """Extract text from PDF using pypdf, then analyse with Gemini Lite — cheap and fast."""
     try:
         if not client:
             raise RuntimeError("GEMINI_API_KEY not configured on server")
 
         await set_stage(ws_id, "transcribing")
 
-        print(f"=== PDF UPLOAD | ws={ws_id} file={file_path} ===")
+        # Extract text locally — no file upload needed, much cheaper
+        print(f"=== PDF TEXT EXTRACT | ws={ws_id} file={file_path} ===")
         loop = asyncio.get_event_loop()
-        gemini_file = await loop.run_in_executor(
-            None,
-            lambda: client.files.upload(
-                file=str(file_path),
-                config=types.UploadFileConfig(mime_type="application/pdf", display_name=source_name),
-            ),
-        )
-        gemini_file_name = gemini_file.name
-        print(f"PDF upload success: {gemini_file_name}")
 
-        while gemini_file.state.name == "PROCESSING":
-            await asyncio.sleep(3)
-            gemini_file = await loop.run_in_executor(
-                None, lambda: client.files.get(name=gemini_file_name)
-            )
+        def extract_pdf_text(path: Path) -> str:
+            from pypdf import PdfReader
+            reader = PdfReader(str(path))
+            pages = []
+            for i, page in enumerate(reader.pages):
+                text = page.extract_text() or ""
+                if text.strip():
+                    pages.append(f"[Page {i+1}]\n{text.strip()}")
+            return "\n\n".join(pages)
 
-        if gemini_file.state.name == "FAILED":
-            raise RuntimeError("Gemini PDF processing failed")
+        pdf_text = await loop.run_in_executor(None, lambda: extract_pdf_text(file_path))
+
+        if not pdf_text.strip():
+            raise RuntimeError("Could not extract text from PDF. The file may be scanned/image-only.")
+
+        print(f"=== PDF EXTRACTED | ws={ws_id} chars={len(pdf_text)} pages={pdf_text.count('[Page')} ===")
+
+        # Truncate to ~100k chars to stay within token limits
+        if len(pdf_text) > 100_000:
+            pdf_text = pdf_text[:100_000] + "\n\n[Document truncated for length]"
 
         await set_stage(ws_id, "analyzing")
 
-        file_part = types.Part.from_uri(file_uri=gemini_file.uri, mime_type="application/pdf")
+        # Use LITE model — text-only is much cheaper
         analysis_resp = await gemini_generate_with_retry(
             lambda: client.models.generate_content(
-                model=GEMINI_MODEL,
-                contents=[file_part, PDF_PROMPT],
+                model=GEMINI_LITE_MODEL,
+                contents=[PDF_PROMPT + "\n\nDOCUMENT TEXT:\n" + pdf_text],
             )
         )
 
@@ -543,12 +547,6 @@ async def analyse_pdf(ws_id: str, file_path: Path, source_name: str):
         print(f"[ERROR] pdf workspace {ws_id}: {exc}\n{tb}")
         await save_error(ws_id, str(exc))
     finally:
-        if gemini_file_name and client:
-            try:
-                loop = asyncio.get_event_loop()
-                await loop.run_in_executor(None, lambda: client.files.delete(name=gemini_file_name))
-            except Exception:
-                pass
         try:
             file_path.unlink(missing_ok=True)
         except Exception:
