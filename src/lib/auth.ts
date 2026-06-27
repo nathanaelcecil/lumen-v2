@@ -6,7 +6,9 @@ export type { User };
 export async function signInWithGoogle() {
   const { error } = await supabase.auth.signInWithOAuth({
     provider: "google",
-    options: { redirectTo: window.location.origin + "/dashboard" },
+    options: { 
+      redirectTo: "https://lumen-v2-six.vercel.app/dashboard"
+    },
   });
   if (error) throw error;
 }
