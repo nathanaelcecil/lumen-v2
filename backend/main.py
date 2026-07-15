@@ -11,6 +11,7 @@ import os
 import uuid
 import json
 import time
+import random
 import asyncio
 import traceback
 from pathlib import Path
@@ -207,22 +208,39 @@ async def save_error(ws_id: str, error: str):
 
 
 # ── Gemini helpers ────────────────────────────────────────────────────────────
-async def gemini_generate_with_retry(fn, max_retries: int = 4):
-    delay = 30
+# Errors worth retrying: rate limits AND transient server-side overload/outages.
+# 429/RESOURCE_EXHAUSTED = you've hit a quota (needs a longer backoff).
+# 503/UNAVAILABLE, 500/INTERNAL = Gemini's servers are overloaded or blipped
+# (usually clears in seconds-to-tens-of-seconds — this was the uncaught case).
+_RETRYABLE_MARKERS = (
+    "429", "RESOURCE_EXHAUSTED",
+    "503", "UNAVAILABLE",
+    "500", "INTERNAL",
+    "overloaded",
+)
+
+
+async def gemini_generate_with_retry(fn, max_retries: int = 5):
+    delay = 8
+    last_exc: Optional[Exception] = None
     for attempt in range(max_retries):
         try:
             loop = asyncio.get_event_loop()
             return await loop.run_in_executor(None, fn)
         except Exception as exc:
+            last_exc = exc
             msg = str(exc)
-            if "429" in msg or "RESOURCE_EXHAUSTED" in msg:
+            if any(marker in msg for marker in _RETRYABLE_MARKERS):
                 if attempt < max_retries - 1:
-                    print(f"[WARN] 429 rate-limit, retrying in {delay}s")
-                    await asyncio.sleep(delay)
-                    delay = min(delay * 2, 120)
+                    # small jitter so concurrent requests don't retry in lockstep
+                    sleep_for = delay + random.uniform(0, delay * 0.3)
+                    print(f"[WARN] transient Gemini error (attempt {attempt + 1}/{max_retries}), "
+                          f"retrying in {sleep_for:.1f}s: {msg[:200]}")
+                    await asyncio.sleep(sleep_for)
+                    delay = min(delay * 2, 90)
                     continue
             raise
-    raise RuntimeError("Gemini rate-limit retries exhausted")
+    raise RuntimeError(f"Gemini retries exhausted after {max_retries} attempts: {last_exc}")
 
 
 ANALYSIS_PROMPT = """
