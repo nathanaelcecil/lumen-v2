@@ -15,6 +15,7 @@ import asyncio
 import traceback
 from pathlib import Path
 from typing import Optional
+from datetime import datetime, timedelta, timezone
 import re as _re
 
 import aiofiles
@@ -123,6 +124,48 @@ def _supa_list_workspaces(user_id: Optional[str] = None):
         q = q.eq("user_id", user_id)
     res = q.order("created_at", desc=True).execute()
     return res.data or []
+
+
+def _supa_list_done_workspaces_for_user(user_id: Optional[str]) -> list:
+    """Fetch id, title, data for every completed workspace belonging to a user.
+    Used to build the due-cards queue across all of a student's material."""
+    if not supa:
+        return []
+    q = supa.table("workspaces").select("id,title,data").eq("status", "done")
+    if user_id:
+        q = q.eq("user_id", user_id)
+    else:
+        q = q.is_("user_id", "null")
+    res = q.execute()
+    return res.data or []
+
+
+def _supa_get_review_rows_for_user(user_id: Optional[str], workspace_ids: list) -> dict:
+    """Returns {(workspace_id, card_id): row} for existing review state."""
+    if not supa or not workspace_ids:
+        return {}
+    q = supa.table("card_reviews").select("*").in_("workspace_id", workspace_ids)
+    q = q.eq("user_id", user_id) if user_id else q.is_("user_id", "null")
+    res = q.execute()
+    return {(r["workspace_id"], r["card_id"]): r for r in (res.data or [])}
+
+
+def _supa_get_review_row(user_id: Optional[str], ws_id: str, card_id: str) -> Optional[dict]:
+    if not supa:
+        return None
+    q = supa.table("card_reviews").select("*").eq("workspace_id", ws_id).eq("card_id", card_id)
+    q = q.eq("user_id", user_id) if user_id else q.is_("user_id", "null")
+    res = q.execute()
+    rows = res.data or []
+    return rows[0] if rows else None
+
+
+def _supa_upsert_review_row(row: dict):
+    if not supa:
+        return
+    supa.table("card_reviews").upsert(
+        row, on_conflict="user_id,workspace_id,card_id,card_type"
+    ).execute()
 
 
 def _supa_check_youtube_cache(video_id: str) -> Optional[str]:
@@ -722,3 +765,128 @@ Answer helpfully and concisely based on this content.
         return {"reply": response.text.strip()}
     except Exception as exc:
         raise HTTPException(500, f"Chat failed: {exc}")
+
+
+# ---------------------------------------------------------------------------
+# Spaced repetition (SM-2)
+# ---------------------------------------------------------------------------
+
+RATING_TO_QUALITY = {"again": 0, "hard": 3, "good": 4, "easy": 5}
+
+
+def _sm2_next_state(quality: int, ease_factor: float, interval_days: int, repetitions: int):
+    """Classic SM-2. quality is 0-5 (we map again/hard/good/easy -> 0/3/4/5)."""
+    if quality < 3:
+        repetitions = 0
+        interval_days = 1
+    else:
+        if repetitions == 0:
+            interval_days = 1
+        elif repetitions == 1:
+            interval_days = 6
+        else:
+            interval_days = round(interval_days * ease_factor)
+        repetitions += 1
+
+    ease_factor = ease_factor + (0.1 - (5 - quality) * (0.08 + (5 - quality) * 0.02))
+    ease_factor = max(ease_factor, 1.3)
+
+    return ease_factor, interval_days, repetitions
+
+
+@app.get("/api/review/due")
+async def get_due_cards(request: Request, limit: int = 30):
+    """Cross-workspace due queue: new (never-reviewed) cards + cards whose
+    next_review_at has passed, newest-due-first, capped at `limit`."""
+    user_id = request.headers.get("x-user-id") or None
+    workspaces = _supa_list_done_workspaces_for_user(user_id)
+    ws_ids = [w["id"] for w in workspaces]
+    review_rows = _supa_get_review_rows_for_user(user_id, ws_ids)
+
+    now = datetime.now(timezone.utc)
+    due, new = [], []
+
+    for ws in workspaces:
+        cards = (ws.get("data") or {}).get("flashcards", [])
+        for card in cards:
+            key = (ws["id"], card["id"])
+            row = review_rows.get(key)
+            item = {
+                "workspaceId": ws["id"],
+                "workspaceTitle": ws.get("title") or "Untitled",
+                "cardId": card["id"],
+                "front": card.get("front", ""),
+                "back": card.get("back", ""),
+            }
+            if row is None:
+                new.append(item)
+            else:
+                next_review = row.get("next_review_at")
+                if next_review and datetime.fromisoformat(next_review.replace("Z", "+00:00")) <= now:
+                    due.append(item)
+
+    queue = due + new  # reviewing overdue cards before introducing new ones
+    return {
+        "total_due": len(due),
+        "total_new": len(new),
+        "cards": queue[:limit],
+    }
+
+
+@app.post("/api/review/{ws_id}/{card_id}")
+async def submit_review(ws_id: str, card_id: str, payload: dict, request: Request):
+    rating = payload.get("rating")
+    if rating not in RATING_TO_QUALITY:
+        raise HTTPException(400, "rating must be one of: again, hard, good, easy")
+
+    user_id = request.headers.get("x-user-id") or None
+    quality = RATING_TO_QUALITY[rating]
+
+    existing = _supa_get_review_row(user_id, ws_id, card_id)
+    ease = existing["ease_factor"] if existing else 2.5
+    interval = existing["interval_days"] if existing else 0
+    reps = existing["repetitions"] if existing else 0
+
+    new_ease, new_interval, new_reps = _sm2_next_state(quality, ease, interval, reps)
+    now = datetime.now(timezone.utc)
+    next_review = now + timedelta(days=new_interval)
+
+    row = {
+        "user_id": user_id,
+        "workspace_id": ws_id,
+        "card_id": card_id,
+        "card_type": "flashcard",
+        "ease_factor": new_ease,
+        "interval_days": new_interval,
+        "repetitions": new_reps,
+        "next_review_at": next_review.isoformat(),
+        "last_reviewed_at": now.isoformat(),
+    }
+    _supa_upsert_review_row(row)
+
+    return {
+        "cardId": card_id,
+        "nextReviewAt": row["next_review_at"],
+        "intervalDays": new_interval,
+        "easeFactor": round(new_ease, 2),
+    }
+
+
+@app.get("/api/review/stats")
+async def get_review_stats(request: Request):
+    """Lightweight due-count for badges, without pulling full card content."""
+    user_id = request.headers.get("x-user-id") or None
+    workspaces = _supa_list_done_workspaces_for_user(user_id)
+    ws_ids = [w["id"] for w in workspaces]
+    review_rows = _supa_get_review_rows_for_user(user_id, ws_ids)
+
+    total_cards = sum(len((w.get("data") or {}).get("flashcards", [])) for w in workspaces)
+    now = datetime.now(timezone.utc)
+    due_count = 0
+    for row in review_rows.values():
+        next_review = row.get("next_review_at")
+        if next_review and datetime.fromisoformat(next_review.replace("Z", "+00:00")) <= now:
+            due_count += 1
+    new_count = total_cards - len(review_rows)
+
+    return {"due": due_count, "new": max(new_count, 0), "total": total_cards}

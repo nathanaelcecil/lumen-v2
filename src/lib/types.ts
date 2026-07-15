@@ -36,6 +36,23 @@ export interface FlashCard {
   back: string;
 }
 
+/** A flashcard queued for spaced-repetition review, with its parent workspace attached. */
+export interface DueCard {
+  workspaceId: string;
+  workspaceTitle: string;
+  cardId: string;
+  front: string;
+  back: string;
+}
+
+export type ReviewRating = "again" | "hard" | "good" | "easy";
+
+export interface ReviewStats {
+  due: number;
+  new: number;
+  total: number;
+}
+
 export interface TranscriptLine {
   time: string;
   seconds: number;

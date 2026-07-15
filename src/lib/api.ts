@@ -55,6 +55,35 @@ export async function getWorkspace(wsId: string): Promise<import("./types").Vide
   return res.json();
 }
 
+export async function getDueCards(limit = 30): Promise<{ total_due: number; total_new: number; cards: import("./types").DueCard[] }> {
+  const headers = await authHeaders();
+  const res = await fetch(`${BASE}/api/review/due?limit=${limit}`, { headers });
+  if (!res.ok) throw new Error(`Fetching due cards failed: ${res.status}`);
+  return res.json();
+}
+
+export async function getReviewStats(): Promise<import("./types").ReviewStats> {
+  const headers = await authHeaders();
+  const res = await fetch(`${BASE}/api/review/stats`, { headers });
+  if (!res.ok) throw new Error(`Fetching review stats failed: ${res.status}`);
+  return res.json();
+}
+
+export async function submitCardReview(
+  workspaceId: string,
+  cardId: string,
+  rating: import("./types").ReviewRating,
+): Promise<{ nextReviewAt: string; intervalDays: number; easeFactor: number }> {
+  const headers = await authHeaders();
+  const res = await fetch(`${BASE}/api/review/${workspaceId}/${cardId}`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", ...headers },
+    body: JSON.stringify({ rating }),
+  });
+  if (!res.ok) throw new Error(`Submitting review failed: ${res.status}`);
+  return res.json();
+}
+
 export async function pollUntilDone(
   wsId: string,
   onStage: (stage: ProcessingStatus["stage"]) => void,
